@@ -19,6 +19,7 @@ from pathlib import Path
 from plyfile import PlyData, PlyElement
 from utils.sh_utils import SH2RGB
 from scene.gaussian_model import BasicPointCloud
+from tqdm import tqdm
 
 class CameraInfo(NamedTuple):
     uid: int
@@ -264,7 +265,7 @@ def readColmapSceneInfo(path, images, eval, object_path, llffhold=8, n_views=100
                            ply_path=ply_path)
     return scene_info
 
-def readCamerasFromTransforms(path, transformsfile, white_background, extension=".png"):
+def readCamerasFromTransforms(path, transformsfile, white_background, extension=".png", objects_folder=None):
     cam_infos = []
 
     with open(os.path.join(path, transformsfile)) as json_file:
@@ -273,7 +274,10 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
 
         frames = contents["frames"]
         for idx, frame in enumerate(frames):
-            cam_name = os.path.join(path, frame["file_path"] + extension)
+            if frame["file_path"].endswith(extension):
+                cam_name = frame["file_path"]
+            else:
+                cam_name = os.path.join(path, frame["file_path"] + extension)
 
             # NeRF 'transform_matrix' is a camera-to-world transform
             c2w = np.array(frame["transform_matrix"])
@@ -289,28 +293,43 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             image_name = Path(cam_name).stem
             image = Image.open(image_path)
 
+            object_path = os.path.join(objects_folder, image_name + '.png')
+            objects = Image.open(object_path) if os.path.exists(object_path) else None
+            objects = np.array(objects) if objects is not None else None  # should have same name
+
             im_data = np.array(image.convert("RGBA"))
 
             bg = np.array([1,1,1]) if white_background else np.array([0, 0, 0])
 
             norm_data = im_data / 255.0
             arr = norm_data[:,:,:3] * norm_data[:, :, 3:4] + bg * (1 - norm_data[:, :, 3:4])
-            image = Image.fromarray(np.array(arr*255.0, dtype=np.byte), "RGB")
+            # image = Image.fromarray(np.array(arr*255.0, dtype=np.byte), "RGB")
+            image = Image.fromarray(np.array(arr*255.0, dtype=np.uint8), "RGB")
 
             fovy = focal2fov(fov2focal(fovx, image.size[0]), image.size[1])
             FovY = fovy 
             FovX = fovx
 
             cam_infos.append(CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX, image=image,
-                            image_path=image_path, image_name=image_name, width=image.size[0], height=image.size[1]))
+                            image_path=image_path, image_name=image_name, width=image.size[0], height=image.size[1], objects=objects))
             
     return cam_infos
 
-def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
+def readNerfSyntheticInfo(path, white_background, eval, objects_folder=None, extension=".png", no_train_test_split=False):
     print("Reading Training Transforms")
-    train_cam_infos = readCamerasFromTransforms(path, "transforms_train.json", white_background, extension)
-    print("Reading Test Transforms")
-    test_cam_infos = readCamerasFromTransforms(path, "transforms_test.json", white_background, extension)
+
+    if objects_folder is not None:
+        objects_folder = os.path.join(path, objects_folder)
+    else:
+        objects_folder = os.path.join(path, "locateanything_mask")
+
+    if not no_train_test_split:
+        train_cam_infos = readCamerasFromTransforms(path, "transforms_train.json", white_background, extension, objects_folder)
+        print("Reading Test Transforms")
+        test_cam_infos = readCamerasFromTransforms(path, "transforms_test.json", white_background, extension, objects_folder)
+    else:
+        train_cam_infos = readCamerasFromTransforms(path, "transforms.json", white_background, extension, objects_folder)
+        test_cam_infos = []
     
     if not eval:
         train_cam_infos.extend(test_cam_infos)
@@ -342,7 +361,192 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
                            ply_path=ply_path)
     return scene_info
 
+def readCamerasFromPartnetVideoSubdir(
+    base_dir: str,
+    transforms_file: str,
+    state_prefix: str,
+    objects_folder,
+    white_background: bool,
+    uid_offset: int = 0,
+):
+    """Read cameras from one PartnetVideo state subfolder (multiview_static or _start).
+
+    Image names embed both the state and the train/test split so that stems
+    never collide when both transforms_train.json and transforms_test.json
+    cameras are combined (eval=False mode).
+
+    Naming convention:
+        multiview_static      / transforms_train.json → s0_tr_0000
+        multiview_static      / transforms_test.json  → s0_te_0000
+        multiview_static_start/ transforms_train.json → s1_tr_0000
+        multiview_static_start/ transforms_test.json  → s1_te_0000
+
+    Args:
+        base_dir        : absolute path to the subfolder, e.g. .../multiview_static
+        transforms_file : filename inside base_dir, e.g. "transforms_train.json"
+        state_prefix    : state part of the prefix, e.g. "s0_" or "s1_"
+        objects_folder  : path to associated-mask folder (or None during mask creation)
+        white_background: composite RGBA onto white vs black
+        uid_offset      : added to per-frame index to keep UIDs globally unique
+    """
+    json_path = os.path.join(base_dir, transforms_file)
+    if not os.path.exists(json_path):
+        return []
+
+    with open(json_path) as f:
+        contents = json.load(f)
+
+    # Encode train vs test split in the prefix so stems stay unique after merge
+    split_tag = "te_" if "test" in transforms_file else "tr_"
+    full_prefix = state_prefix + split_tag   # e.g. "s0_tr_" or "s1_te_"
+
+    cam_infos = []
+    frames = sorted(contents["frames"], key=lambda x: x["file_path"])
+    for idx, frame in enumerate(tqdm(frames, desc=f"Reading PartnetVideo [{full_prefix}]")):
+        file_path = frame["file_path"]  # e.g. "train/rgb/0000"
+
+        img_path = os.path.join(base_dir, file_path)
+        if not os.path.exists(img_path):
+            img_path = img_path + ".png"
+        if not os.path.exists(img_path):
+            print(f"  [warn] image not found: {img_path}")
+            continue
+
+        image = Image.open(img_path)
+        width, height = image.size
+
+        # Composite RGBA onto background (same logic as Blender reader)
+        im_data = np.array(image.convert("RGBA"))
+        bg = np.array([1, 1, 1]) if white_background else np.array([0, 0, 0])
+        norm_data = im_data / 255.0
+        arr = norm_data[:, :, :3] * norm_data[:, :, 3:4] + bg * (1 - norm_data[:, :, 3:4])
+        image = Image.fromarray(np.array(arr * 255.0, dtype=np.uint8), "RGB")
+
+        # Per-frame intrinsics: [[fx, 0, cx], [0, fy, cy], [0, 0, 1]]
+        K = np.array(frame["camera_intrinsics"])
+        fx, fy = float(K[0, 0]), float(K[1, 1])
+        FovX = 2.0 * np.arctan(width / (2.0 * fx))
+        FovY = 2.0 * np.arctan(height / (2.0 * fy))
+
+        # Extrinsics: c2w in OpenGL convention → COLMAP (flip Y and Z axes)
+        c2w = np.array(frame["transform_matrix"])
+        c2w[:3, 1:3] *= -1
+        w2c = np.linalg.inv(c2w)
+        R = np.transpose(w2c[:3, :3])
+        T = w2c[:3, 3]
+
+        stem = Path(file_path).stem          # "0000"
+        image_name = full_prefix + stem      # e.g. "s0_tr_0000" or "s1_te_0000"
+
+        # Load associated object mask (may be absent before lift step)
+        objects = None
+        if objects_folder is not None:
+            obj_path = os.path.join(objects_folder, image_name + ".png")
+            if os.path.exists(obj_path):
+                objects = np.array(Image.open(obj_path))
+
+        cam_infos.append(CameraInfo(
+            uid=uid_offset + idx,
+            R=R, T=T,
+            FovY=FovY, FovX=FovX,
+            image=image,
+            image_path=img_path,
+            image_name=image_name,
+            width=width, height=height,
+            objects=objects,
+        ))
+
+    return cam_infos
+
+
+def readPartnetVideoInfo(path: str, white_background: bool, eval: bool,
+                         object_path=None, pv_state: int = -1):
+    """Load a PartnetVideo scene from multiview_static[_start]/ subfolders.
+
+    Image names are prefixed to avoid stem collisions between states:
+      multiview_static/train/rgb/0000.png  →  image_name "s0_0000"
+      multiview_static_start/train/rgb/0000.png  →  image_name "s1_0000"
+
+    Masks (raw and associated) must use the same prefixed names.
+
+    Args:
+        path         : scene root, e.g. .../data/partnet-video/Table_34610
+        pv_state     : -1 = both states (default), 0 = static only, 1 = start only
+        object_path  : name of associated-mask folder relative to path
+                       (defaults to "locateanything_mask")
+    """
+    static_dir = os.path.join(path, "multiview_static")
+    start_dir  = os.path.join(path, "multiview_static_start")
+
+    objects_folder = os.path.join(path, object_path) if object_path else os.path.join(path, "locateanything_mask")
+
+    train_cams = []
+    test_cams  = []
+    uid_counter = 0
+
+    # State 0: multiview_static (canonical)
+    if pv_state != 1:
+        s0_train = readCamerasFromPartnetVideoSubdir(
+            static_dir, "transforms_train.json", "s0_",
+            objects_folder, white_background, uid_offset=uid_counter,
+        )
+        uid_counter += len(s0_train)
+        s0_test = readCamerasFromPartnetVideoSubdir(
+            static_dir, "transforms_test.json", "s0_",
+            objects_folder, white_background, uid_offset=uid_counter,
+        )
+        uid_counter += len(s0_test)
+        train_cams.extend(s0_train)
+        test_cams.extend(s0_test)
+
+    # State 1: multiview_static_start (alternate state)
+    if pv_state != 0 and os.path.isdir(start_dir):
+        s1_train = readCamerasFromPartnetVideoSubdir(
+            start_dir, "transforms_train.json", "s1_",
+            objects_folder, white_background, uid_offset=uid_counter,
+        )
+        uid_counter += len(s1_train)
+        s1_test = readCamerasFromPartnetVideoSubdir(
+            start_dir, "transforms_test.json", "s1_",
+            objects_folder, white_background, uid_offset=uid_counter,
+        )
+        uid_counter += len(s1_test)
+        train_cams.extend(s1_train)
+        test_cams.extend(s1_test)
+
+    state_desc = {-1: "both", 0: "static only", 1: "start only"}.get(pv_state, str(pv_state))
+    print(f"PartnetVideo [{state_desc}]: {len(train_cams)} train + {len(test_cams)} test cameras")
+
+    if not eval:
+        train_cams.extend(test_cams)
+        test_cams = []
+
+    if not train_cams:
+        raise RuntimeError(f"No cameras loaded from {path}. Check multiview_static/ layout.")
+
+    nerf_normalization = getNerfppNorm(train_cams)
+
+    # Point cloud: prefer scene root, fall back to multiview_static subfolder
+    ply_path = os.path.join(path, "points3d.ply")
+    if not os.path.exists(ply_path):
+        ply_path = os.path.join(static_dir, "points3d.ply")
+
+    try:
+        pcd = fetchPly(ply_path)
+    except Exception:
+        pcd = None
+
+    return SceneInfo(
+        point_cloud=pcd,
+        train_cameras=train_cams,
+        test_cameras=test_cams,
+        nerf_normalization=nerf_normalization,
+        ply_path=ply_path,
+    )
+
+
 sceneLoadTypeCallbacks = {
     "Colmap": readColmapSceneInfo,
-    "Blender" : readNerfSyntheticInfo
+    "Blender": readNerfSyntheticInfo,
+    "PartnetVideo": readPartnetVideoInfo,
 }

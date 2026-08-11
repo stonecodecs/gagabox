@@ -26,6 +26,15 @@ import cv2
 from sklearn.decomposition import PCA
 import json
 
+from utils.bbox_utils import (
+    draw_class_bboxes_on_image,
+    load_class_names,
+)
+# 3D bounding-box *extraction* now lives in articulate.py so that render.py is a
+# pure renderer.  We only borrow the extraction helper for the --render_bboxes
+# path; everything else in this file is unchanged.
+from articulate import compute_and_save_class_bboxes
+
 def feature_to_rgb(features):
     # Input features shape: (16, H, W)
     
@@ -158,6 +167,38 @@ def render_set(model_path, name, iteration, views, gaussians, pipeline, backgrou
         # torchvision.utils.save_image(gt, os.path.join(gts_path, '{0:05d}'.format(idx) + ".png"))
         torchvision.utils.save_image(gt, os.path.join(gts_path, '{}'.format(view.image_name) + ".png"))
 
+def render_bbox_set(model_path, name, iteration, views, gaussians, pipeline, background, classifier,
+                    num_classes, source_path, render_params):
+    output_root = os.path.join(model_path, name, "ours_{}".format(iteration))
+    bbox_render_path = os.path.join(output_root, "objects_bbox")
+    makedirs(bbox_render_path, exist_ok=True)
+
+    print(f"[{name}] Extracting 3D class bounding boxes (delegated to articulate.py)...")
+    class_bboxes = compute_and_save_class_bboxes(
+        gaussians, views, pipeline, background, classifier, num_classes,
+        source_path, os.path.join(output_root, "class_bboxes.json"), render_params,
+    )
+    class_names = load_class_names(source_path)
+    label_summary = ", ".join(
+        f"{cid}" + (f" ({class_names[cid]})" if cid in class_names else "") + f": {bbox['num_gaussians']} gaussians"
+        for cid, bbox in sorted(class_bboxes.items())
+    )
+    print(f"[{name}] Saved {len(class_bboxes)} class bounding boxes — {label_summary}")
+
+    for view in tqdm(views, desc="Rendering class bounding boxes"):
+        view = view.to("cuda")
+        rendering = render(view, gaussians, pipeline, background)["render"]
+        rgb = (torch.clamp(rendering, min=0.0, max=1.0).permute(1, 2, 0).cpu().numpy() * 255.0).astype(np.uint8)
+
+        bbox_image = draw_class_bboxes_on_image(
+            rgb,
+            class_bboxes,
+            view,
+            id2rgb,
+            line_thickness=render_params.bbox_line_thickness,
+        )
+        Image.fromarray(bbox_image).save(os.path.join(bbox_render_path, f"{view.image_name}.png"))
+
 def render_sets(dataset : ModelParams, pipeline : PipelineParams,  render_params : RenderParams):
     with torch.no_grad():
         gaussians = GaussianModel(dataset.sh_degree)
@@ -176,15 +217,32 @@ def render_sets(dataset : ModelParams, pipeline : PipelineParams,  render_params
         bg_color = [1,1,1] if dataset.white_background else [0, 0, 0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
-        if render_params.render_video:
+        run_standard = not render_params.bbox_only
+        run_bboxes = render_params.render_bboxes or render_params.bbox_only
+
+        if render_params.render_video and run_standard:
             render_video_func(dataset.source_path, dataset.model_path, scene.loaded_iter, scene.getTrainCameras(),
                          gaussians, pipeline, background, classifier, args.fps)
 
-        if not render_params.skip_train:
+        if run_standard and not render_params.skip_train:
              render_set(dataset.model_path, "train", scene.loaded_iter, scene.getTrainCameras(), gaussians, pipeline, background, classifier)
 
-        if (not render_params.skip_test) and (len(scene.getTestCameras()) > 0):
+        if run_standard and (not render_params.skip_test) and (len(scene.getTestCameras()) > 0):
              render_set(dataset.model_path, "test", scene.loaded_iter, scene.getTestCameras(), gaussians, pipeline, background, classifier)
+
+        if run_bboxes and not render_params.skip_train:
+            render_bbox_set(
+                dataset.model_path, "train", scene.loaded_iter, scene.getTrainCameras(),
+                gaussians, pipeline, background, classifier, num_classes,
+                dataset.source_path, render_params,
+            )
+
+        if run_bboxes and (not render_params.skip_test) and (len(scene.getTestCameras()) > 0):
+            render_bbox_set(
+                dataset.model_path, "test", scene.loaded_iter, scene.getTestCameras(),
+                gaussians, pipeline, background, classifier, num_classes,
+                dataset.source_path, render_params,
+            )
 
 if __name__ == "__main__":
     # Set up command line argument parser

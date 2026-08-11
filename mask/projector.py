@@ -46,15 +46,25 @@ class GaussianProjector(torch.nn.Module):
         assert os.path.exists(self.raw_mask_folder), "Mask folder does not exist."
         self.associated_mask_folder = os.path.join(self.source_path, "{0}_mask".format(self.seg_method))
         os.makedirs(self.associated_mask_folder, exist_ok=True)
-        if params["visualize"]:
+        self.visualize = params.get("visualize", False)
+        if self.visualize:
             self.visualize = True
             self.visualize_folder = os.path.join(self.source_path, "{0}_mask_vis".format(self.seg_method))
             os.makedirs(self.visualize_folder, exist_ok=True)
             self.random_colors = get_n_different_colors(1000)
         
-        # For mask partition
-        random_mask = self.load_mask(self.viewpoint_camera[0])
-        self.image_width, self.image_height = random_mask.shape[1], random_mask.shape[2]
+        # For mask partition: derive image dimensions from any mask that exists,
+        # falling back to camera image dimensions when all masks are missing/blank.
+        self.image_width = self.image_height = 0
+        for _probe_cam in self.viewpoint_camera:
+            _probe_mask = self.load_mask(_probe_cam)
+            if _probe_mask.shape[0] > 0:   # at least one object channel → valid dims
+                self.image_width, self.image_height = _probe_mask.shape[1], _probe_mask.shape[2]
+                break
+        if self.image_width == 0:
+            # No annotated frames at all: use camera image size
+            _cam0 = self.viewpoint_camera[0]
+            self.image_width, self.image_height = _cam0.image_width, _cam0.image_height
         self.patch_width = self.image_width // self.num_patches + 1 if self.image_width % self.num_patches != 0 else self.image_width // self.num_patches
         self.patch_height = self.image_height // self.num_patches + 1 if self.image_height % self.num_patches != 0 else self.image_height // self.num_patches
         self.patch_mask = torch.zeros((self.num_patches, self.num_patches, self.image_width, self.image_height), dtype=torch.bool, device=self.device)
@@ -133,14 +143,28 @@ class GaussianProjector(torch.nn.Module):
     def build_mask_association(self):
         for view in tqdm(self.viewpoint_camera):
             view = view.to(self.device)
+
+            # Check whether the raw mask file exists and has any detections.
+            mask_path = os.path.join(self.raw_mask_folder, view.image_name + ".png")
+            raw_mask = cv2.imread(mask_path, cv2.IMREAD_UNCHANGED)
+            has_detections = raw_mask is not None and int(raw_mask.max()) > 0
+
+            if not has_detections:
+                # Write an all-zero (background-only) associated mask and move on.
+                object_mask = np.zeros((self.image_height, self.image_width), dtype=np.uint8)
+                object_mask_path = os.path.join(self.associated_mask_folder, view.image_name + ".png")
+                cv2.imwrite(object_mask_path, object_mask)
+                if self.visualize:
+                    blank_vis = np.zeros((self.image_height, self.image_width, 3), dtype=np.uint8)
+                    cv2.imwrite(os.path.join(self.visualize_folder, view.image_name + ".png"), blank_vis)
+                continue
+
             if self.num_mask == 0:
                 labels = self.initialize(view)
             else:
                 labels = self.associate(view)
-            
-            mask_path = os.path.join(self.raw_mask_folder, view.image_name + ".png")
-            mask = cv2.imread(mask_path, cv2.IMREAD_UNCHANGED)
-            object_mask = convert_matched_mask(labels, mask)
+
+            object_mask = convert_matched_mask(labels, raw_mask)
             object_mask_path = os.path.join(self.associated_mask_folder, view.image_name + ".png")
             cv2.imwrite(object_mask_path, object_mask)
             if self.visualize:
@@ -199,6 +223,10 @@ class GaussianProjector(torch.nn.Module):
     def load_mask(self, viewpoint):
         mask_path = os.path.join(self.raw_mask_folder, viewpoint.image_name + ".png")
         mask = cv2.imread(mask_path, cv2.IMREAD_UNCHANGED)
+        # Missing file or all-background mask → return empty (0-object) binary mask
+        if mask is None or int(mask.max()) == 0:
+            empty = np.zeros((0, self.image_height, self.image_width), dtype=bool)
+            return torch.tensor(empty, dtype=torch.bool, device=self.device)
         binary_mask_mask = mask_id_to_binary_mask(mask)
         binary_mask = torch.tensor(binary_mask_mask, dtype=torch.bool, device=self.device).transpose(1, 2)
         return binary_mask

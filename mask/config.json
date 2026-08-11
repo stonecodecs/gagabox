@@ -13,5 +13,11 @@
         "entityseg_config_file": "mask/detectron2/detectron2/projects/CropFormer/configs/entityv2/entity_segmentation/cropformer_hornet_3x.yaml",
         "entityseg_checkpoint_path": "{your_weight_path}/CropFormer_hornet_3x_03823a.pth",
         "confidence_threshold": 0.5
+    },
+    "locateanything":
+    {
+        "model_path": "nvidia/LocateAnything-3B",
+        "generation_mode": "hybrid",
+        "dtype": "bfloat16"
     }
 }

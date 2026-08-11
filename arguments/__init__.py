@@ -60,6 +60,8 @@ class ModelParams(ParamGroup):
         self._object_path = "sam_mask"
         self.num_classes = 200
         self.lift = False
+        # PartnetVideo: -1 = both states, 0 = multiview_static only, 1 = multiview_static_start only
+        self.pv_state = -1
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):
@@ -108,6 +110,18 @@ class RenderParams(ParamGroup):
         self.skip_test = False
         self.render_video = False
         self.fps = 30
+        self.render_bboxes = False
+        self.bbox_only = False
+        self.bbox_min_gaussians = 100
+        self.bbox_opacity_threshold = 0.05
+        self.bbox_min_vote_ratio = 0.5
+        self.bbox_percentile = 2.0
+        self.bbox_depth_aware = True
+        self.bbox_line_thickness = 2
+        self.bbox_use_dbscan = False
+        self.bbox_dbscan_eps = 0.1
+        self.bbox_dbscan_min_samples = 10
+        self.bbox_skip_align_pca = False
         super().__init__(parser, "Rendering Parameters")
 
 def get_combined_args(parser : ArgumentParser):
